@@ -1,0 +1,4 @@
+__pycache__/
+__pycache__/*
+strategy/__pycache__/
+docs/
