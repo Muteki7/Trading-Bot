@@ -26,6 +26,7 @@ import pandas as pd
 from strategy.gate0_v2 import (
     find_swing_highs,
     find_swing_lows,
+    confirmed_swing_values,
     _normalize_lookback_config
 )
 
@@ -60,12 +61,12 @@ def compute_gate1_bias(
         gate0 = df.loc[i, "gate0"]
 
         if gate0 == "BEARISH_TREND":
-            recent_sh = df.loc[:i][df.loc[:i]["is_sh"]]["high"].values
+            recent_sh = confirmed_swing_values(df["is_sh"], df["high"], lookback_s, i)
             lh_intact = len(recent_sh) >= 2 and recent_sh[-1] < recent_sh[-2]
             biases.append("BEARISH" if lh_intact else "NO_BIAS")
 
         elif gate0 == "BULLISH_TREND":
-            recent_sl = df.loc[:i][df.loc[:i]["is_sl"]]["low"].values
+            recent_sl = confirmed_swing_values(df["is_sl"], df["low"], lookback_s, i)
             hl_intact = len(recent_sl) >= 2 and recent_sl[-1] > recent_sl[-2]
             biases.append("BULLISH" if hl_intact else "NO_BIAS")
 

@@ -15,6 +15,20 @@ Data source (backtest mode):
   via data.fetch_historical.  Place both CSVs in that folder before running.
   This keeps the live pipeline (kite_data.py) completely untouched.
 
+Entry: a signal is only known once its bar has closed, so the trade opens at
+the NEXT bar's open.  If that open is already at or past the stop, the trade
+is skipped.
+
+Fills: slippage always works against the trade, on entries and every exit.
+If a bar opens already past the stop, the stop fills at that open, not at the
+stop price.
+
+Costs: a rough model of Zerodha NIFTY futures charges, subtracted from each
+trade's rupee P&L.  See round_trip_cost().
+
+Metrics: CAGR uses calendar dates.  Sharpe, Calmar and max drawdown use a daily
+equity curve that includes the open trade's unrealised P&L.
+
 Exit priority (unchanged from v2):
     1. Gate 0 flips to CORRECTION/RANGING → exit immediately
     2. Price hits trailing SL level       → stopped out
@@ -42,8 +56,21 @@ from strategy.trailing_sl  import update_trailing_sl_short, update_trailing_sl_l
 
 # ── Fixed constants ────────────────────────────────────────────────────────────
 LOT_SIZE        = 65       # NIFTY futures: 1 lot = 65 units
-SLIPPAGE_PTS    = 2
+SLIPPAGE_PTS    = 2        # index points per fill, always against the trade
 MAX_HOLD_BARS   = 200
+TRADING_DAYS_PER_YEAR = 252   # annualises the daily Sharpe ratio
+
+# ── Trading costs (rough model of Zerodha NIFTY futures charges) ──────────────
+# Per round trip on a position of notional N = price x LOT_SIZE x lots:
+#     cost = 0.007% x N  +  STT x sell-leg notional  +  Rs 47
+COST_PCT_OF_NOTIONAL = 0.00007   # exchange charges, stamp duty, SEBI fee, GST on them
+COST_FIXED_RUPEES    = 47.0      # Rs 20 brokerage per order (Rs 40 round trip) + 18% GST
+STT_SELL_RATES = [               # (in force from, STT on the sell leg)
+    ("1900-01-01", 0.0001),
+    ("2023-04-01", 0.000125),
+    ("2024-10-01", 0.0002),
+    ("2026-04-01", 0.0005),
+]
 
 # ── Capital & risk parameters ──────────────────────────────────────────────────
 INITIAL_EQUITY  = 150000  # ₹25,000 starting capital
@@ -79,14 +106,15 @@ OUTPUT_DIR = PROJECT_ROOT
 def run_backtest(signals: pd.DataFrame):
     df = signals.copy().reset_index(drop=True)
 
+    opens  = df["open"].values
     highs  = df["high"].values
     lows   = df["low"].values
-    closes = df["close"].values
 
     # Initialise risk engine
     engine = RiskEngine(initial_equity=INITIAL_EQUITY, cfg=RISK_CFG)
 
     in_trade    = False
+    pending     = None    # signal row waiting to be filled at the next open
     direction   = None
     entry_price = None
     sl_level    = None
@@ -104,6 +132,35 @@ def run_backtest(signals: pd.DataFrame):
     for i in range(len(df)):
         row = df.iloc[i]
 
+        # ── Fill the previous bar's signal at this bar's open ─────────────────
+        if pending is not None:
+            sig_row, pending = pending, None
+            raw_entry = float(opens[i])
+            risk_pts  = (sig_row["sl_level"] - raw_entry if sig_row["signal"] == "SHORT"
+                         else raw_entry - sig_row["sl_level"])
+
+            if risk_pts > 0:    # otherwise the open is already past the stop
+                direction    = sig_row["signal"]
+                initial_sl   = sig_row["sl_level"]
+                sl_level     = initial_sl
+                entry_bar    = i
+                entry_date   = row["date"]
+                entry_path   = sig_row["path"]
+                bars_held    = 0
+                entry_price  = (raw_entry - SLIPPAGE_PTS if direction == "SHORT"
+                                else raw_entry + SLIPPAGE_PTS)
+
+                # Dynamic lot sizing via risk engine (3-constraint system)
+                atr_signal = sig_row.get("atr", None)
+                current_lots, current_breakdown = engine.lots_for_signal(
+                    risk_pts    = float(risk_pts),
+                    lot_size    = LOT_SIZE,
+                    entry_price = raw_entry,
+                    atr         = float(atr_signal) if atr_signal else float(risk_pts),
+                )
+                equity_at_entry = engine.equity
+                in_trade = True
+
         # ── Manage open position ──────────────────────────────────────────────
         if in_trade:
             bars_held += 1
@@ -116,8 +173,8 @@ def run_backtest(signals: pd.DataFrame):
 
             # Exit 1: Gate 0 correction/ranging
             if row["gate0_state"] in ("CORRECTION", "RANGING"):
-                exit_price  = (row["close"] - SLIPPAGE_PTS if direction == "SHORT"
-                               else row["close"] + SLIPPAGE_PTS)
+                exit_price  = (row["close"] + SLIPPAGE_PTS if direction == "SHORT"
+                               else row["close"] - SLIPPAGE_PTS)
                 pnl_pts     = (entry_price - exit_price if direction == "SHORT"
                                else exit_price - entry_price)
                 trade = _close_trade(
@@ -133,8 +190,13 @@ def run_backtest(signals: pd.DataFrame):
             sl_hit = (direction == "SHORT" and row["high"] >= sl_level) or \
                      (direction == "LONG"  and row["low"]  <= sl_level)
             if sl_hit:
-                exit_price  = (sl_level + SLIPPAGE_PTS if direction == "SHORT"
-                               else sl_level - SLIPPAGE_PTS)
+                # If the bar opened past the stop, the stop fills at that open
+                if direction == "SHORT":
+                    stop_fill = max(sl_level, float(opens[i]))
+                else:
+                    stop_fill = min(sl_level, float(opens[i]))
+                exit_price  = (stop_fill + SLIPPAGE_PTS if direction == "SHORT"
+                               else stop_fill - SLIPPAGE_PTS)
                 pnl_pts     = (entry_price - exit_price if direction == "SHORT"
                                else exit_price - entry_price)
                 trade = _close_trade(
@@ -148,8 +210,8 @@ def run_backtest(signals: pd.DataFrame):
 
             # Exit 3: Max hold bars
             if bars_held >= MAX_HOLD_BARS:
-                exit_price  = (row["close"] - SLIPPAGE_PTS if direction == "SHORT"
-                               else row["close"] + SLIPPAGE_PTS)
+                exit_price  = (row["close"] + SLIPPAGE_PTS if direction == "SHORT"
+                               else row["close"] - SLIPPAGE_PTS)
                 pnl_pts     = (entry_price - exit_price if direction == "SHORT"
                                else exit_price - entry_price)
                 trade = _close_trade(
@@ -161,44 +223,15 @@ def run_backtest(signals: pd.DataFrame):
                 in_trade = False
                 continue
 
-        # ── New entry ─────────────────────────────────────────────────────────
+        # ── New signal: fill it at the next bar's open ────────────────────────
         if not in_trade and row["signal"] in ("SHORT", "LONG"):
-            direction    = row["signal"]
-            initial_sl   = row["sl_level"]
-            sl_level     = initial_sl
-            entry_bar    = i
-            entry_date   = row["date"]
-            entry_path   = row["path"]
-            bars_held    = 0
-            raw_entry    = row["entry_price"]
-            entry_price  = (raw_entry + SLIPPAGE_PTS if direction == "SHORT"
-                            else raw_entry - SLIPPAGE_PTS)
-
-            # Dynamic lot sizing via risk engine (3-constraint system)
-            risk_pts_signal = row.get("risk_pts",    None)
-            atr_signal      = row.get("atr",         None)
-            ep_for_sizing   = float(raw_entry) if raw_entry else 1.0
-
-            if risk_pts_signal is not None and risk_pts_signal > 0:
-                current_lots, lot_breakdown = engine.lots_for_signal(
-                    risk_pts    = float(risk_pts_signal),
-                    lot_size    = LOT_SIZE,
-                    entry_price = ep_for_sizing,
-                    atr         = float(atr_signal) if atr_signal else float(risk_pts_signal),
-                )
-            else:
-                current_lots  = RISK_CFG.min_lots
-                lot_breakdown = {}
-
-            equity_at_entry  = engine.equity
-            current_breakdown = lot_breakdown
-            in_trade = True
+            pending = row
 
     # Force close at end of data
     if in_trade:
         last = df.iloc[-1]
-        exit_price = (last["close"] - SLIPPAGE_PTS if direction == "SHORT"
-                      else last["close"] + SLIPPAGE_PTS)
+        exit_price = (last["close"] + SLIPPAGE_PTS if direction == "SHORT"
+                      else last["close"] - SLIPPAGE_PTS)
         pnl_pts = (entry_price - exit_price if direction == "SHORT"
                    else exit_price - entry_price)
         trades.append(_close_trade(
@@ -208,19 +241,69 @@ def run_backtest(signals: pd.DataFrame):
             current_lots, equity_at_entry, current_breakdown))
 
     trades_df = pd.DataFrame(trades)
-    summary   = _compute_summary(trades_df, engine) if len(trades_df) > 0 else {}
+    summary   = (_compute_summary(trades_df, daily_equity_curve(df, trades_df), engine)
+                 if len(trades_df) > 0 else {})
     return trades_df, summary, engine
 
 
+def daily_equity_curve(signals: pd.DataFrame, trades: pd.DataFrame) -> pd.Series:
+    """
+    Account equity at each day's last 60M close, indexed by date.
+
+    Closed trades count in full from their exit bar.  An open trade counts at
+    its unrealised P&L, so losses show up before the trade is closed.
+    """
+    dates  = pd.to_datetime(signals["date"]).reset_index(drop=True)
+    closes = signals["close"].to_numpy(dtype=float)
+    equity = np.full(len(dates), float(INITIAL_EQUITY))
+
+    for t in trades.itertuples():
+        start = dates.searchsorted(pd.Timestamp(t.entry_date))
+        end   = dates.searchsorted(pd.Timestamp(t.exit_date))
+        sign  = 1 if t.direction == "LONG" else -1
+        equity[start:end] += sign * (closes[start:end] - t.entry_price) * LOT_SIZE * t.lots
+        equity[end:]      += t.pnl_rupees
+
+    return pd.Series(equity, index=dates.dt.normalize()).groupby(level=0).last()
+
+
 # ── Trade record helpers ───────────────────────────────────────────────────────
+
+def _stt_sell_rate(sell_date) -> float:
+    """STT rate on the sell leg in force on sell_date."""
+    rate = STT_SELL_RATES[0][1]
+    for start, r in STT_SELL_RATES:
+        if pd.Timestamp(sell_date) >= pd.Timestamp(start):
+            rate = r
+    return rate
+
+
+def round_trip_cost(direction, entry_price, exit_price, lots,
+                    entry_date, exit_date) -> float:
+    """
+    Rough rupee cost of one round trip, using the model in Plan_v1.md (D4).
+
+    The sell leg is the exit for a long and the entry for a short; STT uses
+    the rate in force on that leg's date.
+    """
+    if direction == "LONG":
+        sell_price, sell_date = exit_price, exit_date
+    else:
+        sell_price, sell_date = entry_price, entry_date
+    notional = entry_price * LOT_SIZE * lots
+    stt      = _stt_sell_rate(sell_date) * sell_price * LOT_SIZE * lots
+    return COST_PCT_OF_NOTIONAL * notional + stt + COST_FIXED_RUPEES
+
 
 def _close_trade(engine: RiskEngine,
                  entry_date, entry_price, direction, path,
                  exit_date, exit_price, reason, pnl_pts,
                  bars_held, initial_sl, final_sl,
                  lots, equity_before, lot_breakdown: dict) -> dict:
-    """Close trade, update engine, return log dict."""
-    pnl_rupees = pnl_pts * LOT_SIZE * lots
+    """Close trade, update engine, return log dict.  pnl_rupees is after costs."""
+    costs      = round_trip_cost(direction, entry_price, exit_price, lots,
+                                 entry_date, exit_date)
+    pnl_rupees = pnl_pts * LOT_SIZE * lots - costs
 
     snap = engine.snapshot()   # BEFORE update
     engine.update_after_trade(pnl_rupees)
@@ -238,12 +321,13 @@ def _close_trade(engine: RiskEngine,
         "bars_held":        bars_held,
         "lots":             lots,
         "pnl_pts":          round(pnl_pts,     2),
+        "costs_rupees":     round(costs,       2),
         "pnl_rupees":       round(pnl_rupees,  2),
         "equity_before":    round(equity_before, 0),
         "equity_after":     round(engine.equity,  0),
         "trade_return_pct": round(pnl_rupees / equity_before * 100, 4)
                             if equity_before > 0 else 0.0,
-        "win":              pnl_pts > 0,
+        "win":              pnl_rupees > 0,    # net of costs
         # Risk-engine state at entry decision time
         "risk_fraction_q":  snap["q"],
         "rolling_sharpe":   snap["rolling_sharpe"],
@@ -265,7 +349,8 @@ def _close_trade(engine: RiskEngine,
 
 # ── Summary statistics ─────────────────────────────────────────────────────────
 
-def _compute_summary(trades: pd.DataFrame, engine: RiskEngine) -> dict:
+def _compute_summary(trades: pd.DataFrame, daily_equity: pd.Series,
+                     engine: RiskEngine) -> dict:
     wins   = trades[trades["win"] == True]
     losses = trades[trades["win"] == False]
 
@@ -278,30 +363,28 @@ def _compute_summary(trades: pd.DataFrame, engine: RiskEngine) -> dict:
     pf = (gross_win / abs(gross_loss)
           if len(losses) > 0 and gross_loss != 0 else np.inf)
 
-    # Equity-based Sharpe (per-trade returns)
-    returns     = trades["trade_return_pct"].values / 100.0
-    ret_mean    = returns.mean()
-    ret_std     = returns.std(ddof=1) if len(returns) > 1 else 1e-9
-    sharpe_full = float(ret_mean / ret_std * np.sqrt(RISK_CFG.trades_per_year)) \
+    # Daily equity curve, starting from the initial capital
+    equity_curve = np.r_[float(INITIAL_EQUITY), daily_equity.to_numpy(dtype=float)]
+    peaks        = np.maximum.accumulate(equity_curve)
+    max_dd_pct   = float((1.0 - equity_curve / peaks).max() * 100)
+    max_dd_abs   = float((equity_curve - peaks).min())
+
+    # Sharpe (annualised from daily returns, zero risk-free rate)
+    returns     = equity_curve[1:] / equity_curve[:-1] - 1.0
+    ret_std     = returns.std(ddof=1) if len(returns) > 1 else 0.0
+    sharpe_full = float(returns.mean() / ret_std * np.sqrt(TRADING_DAYS_PER_YEAR)) \
                   if ret_std > 1e-9 else 0.0
 
-    # Equity curve
-    equity_curve = trades["equity_after"].values
-    peaks        = np.maximum.accumulate(equity_curve)
-    drawdowns    = equity_curve - peaks
-    max_dd_pct   = float((1.0 - equity_curve / peaks).max() * 100)
-    max_dd_abs   = float(drawdowns.min())
-
-    # Calmar (annualised)
-    final_equity = equity_curve[-1]
-    years        = len(trades) / RISK_CFG.trades_per_year
-    if years > 0 and INITIAL_EQUITY > 0:
-        total_return = (final_equity / INITIAL_EQUITY - 1.0)
-        cagr         = (1.0 + total_return) ** (1.0 / years) - 1.0
-        calmar_full  = cagr / (max_dd_pct / 100.0) if max_dd_pct > 0 else np.inf
+    # CAGR over calendar time, and Calmar
+    years  = (daily_equity.index[-1] - daily_equity.index[0]).days / 365.25
+    growth = equity_curve[-1] / INITIAL_EQUITY
+    if years <= 0:
+        cagr = 0.0
+    elif growth <= 0:
+        cagr = -1.0    # account wiped out
     else:
-        cagr         = 0.0
-        calmar_full  = 0.0
+        cagr = growth ** (1.0 / years) - 1.0
+    calmar_full = cagr / (max_dd_pct / 100.0) if max_dd_pct > 0 else np.inf
 
     by_dir = trades.groupby("direction").agg(
         n=("pnl_rupees",   "count"),
@@ -341,7 +424,8 @@ def _compute_summary(trades: pd.DataFrame, engine: RiskEngine) -> dict:
 
 # ── Plotting ───────────────────────────────────────────────────────────────────
 
-def plot_results(trades: pd.DataFrame, summary: dict, output_path: Path):
+def plot_results(trades: pd.DataFrame, daily_equity: pd.Series, summary: dict,
+                 output_path: Path):
     fig, axes = plt.subplots(4, 1, figsize=(15, 14))
     fig.patch.set_facecolor("#1a1a18")
     for ax in axes:
@@ -356,13 +440,14 @@ def plot_results(trades: pd.DataFrame, summary: dict, output_path: Path):
     PURPLE = "#9B59B6"
 
     # ── Panel 0: Equity curve ─────────────────────────────────────────────────
-    eq = trades["equity_after"].values
+    eq = daily_equity.to_numpy(dtype=float)
+    eq_dates = daily_equity.index
     ax = axes[0]
-    ax.plot(trades["exit_date"], eq, color=GREEN, linewidth=1.5)
+    ax.plot(eq_dates, eq, color=GREEN, linewidth=1.5)
     ax.axhline(INITIAL_EQUITY, color="#444441", linewidth=0.8, linestyle="--")
-    ax.fill_between(trades["exit_date"], eq, INITIAL_EQUITY,
+    ax.fill_between(eq_dates, eq, INITIAL_EQUITY,
                     where=eq >= INITIAL_EQUITY, alpha=0.15, color=GREEN)
-    ax.fill_between(trades["exit_date"], eq, INITIAL_EQUITY,
+    ax.fill_between(eq_dates, eq, INITIAL_EQUITY,
                     where=eq  < INITIAL_EQUITY, alpha=0.15, color=RED)
     ax.set_title("Equity Curve (₹) — Dynamic Lot Sizing", color="#e8e6df", fontsize=11)
     ax.set_ylabel("Account Equity (₹)", color="#9c9a92")
@@ -380,16 +465,16 @@ def plot_results(trades: pd.DataFrame, summary: dict, output_path: Path):
     axes[1].set_ylabel("P&L per trade (₹)", color="#9c9a92")
 
     # ── Panel 2: Drawdown ─────────────────────────────────────────────────────
-    peaks = np.maximum.accumulate(eq)
+    peaks = np.maximum.accumulate(np.maximum(eq, INITIAL_EQUITY))
     dd    = eq - peaks
-    axes[2].fill_between(trades["exit_date"], dd, 0, color=RED, alpha=0.4)
-    axes[2].plot(trades["exit_date"], dd, color=RED, linewidth=1)
+    axes[2].fill_between(eq_dates, dd, 0, color=RED, alpha=0.4)
+    axes[2].plot(eq_dates, dd, color=RED, linewidth=1)
     axes[2].axhline(-INITIAL_EQUITY * 0.10, color=AMBER, linewidth=0.8,
                     linestyle="--", label="10 % warn")
     axes[2].axhline(-INITIAL_EQUITY * 0.25, color=RED,   linewidth=0.8,
                     linestyle="--", label="25 % halt")
     axes[2].legend(fontsize=8, facecolor="#2c2c2a", labelcolor="#9c9a92")
-    axes[2].set_title("Drawdown (₹)", color="#e8e6df", fontsize=11)
+    axes[2].set_title("Drawdown (₹), daily, open trades included", color="#e8e6df", fontsize=11)
     axes[2].set_ylabel("Drawdown (₹)", color="#9c9a92")
 
     # ── Panel 3: Lot sizes & rolling Sharpe ───────────────────────────────────
@@ -490,7 +575,7 @@ if __name__ == "__main__":
     print(f"\nTrade log → {trades_path}")
 
     chart_path = OUTPUT_DIR / "equity_curve_v3.png"
-    plot_results(trades, summary, chart_path)
+    plot_results(trades, daily_equity_curve(signals, trades), summary, chart_path)
 
     # ── Breakdowns ────────────────────────────────────────────────────────────
     print("\nExit reason breakdown:")

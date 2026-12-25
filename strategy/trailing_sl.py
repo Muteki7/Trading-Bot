@@ -5,8 +5,8 @@ Single source of truth for trailing stop logic.
 Imported by:  run_backtest_v3.py  AND  live/shadow_tracker.py
 
 Both functions take absolute indices into the full arrays and
-slice [entry_bar : i+1] internally, exactly matching the
-original logic in run_backtest_v3.py.
+slice [entry_bar : i] internally.  Bar i itself is left out: the stop
+being tested against bar i must come from bars that closed before it.
 
 SL movement rules:
   SHORT → SL can only move DOWN  (latest swing HIGH inside window)
@@ -65,14 +65,15 @@ def update_trailing_sl_short(
     current_sl: float,
 ) -> float:
     """
+    Stop in force DURING bar i, built from bars that closed before it.
     SHORT: SL can only move DOWN.
     Move SL to the last LH *only after* a new LL has been printed on 60M.
     """
     if i <= entry_bar:
         return current_sl
 
-    window_highs = highs[entry_bar : i + 1]
-    window_lows  = lows[entry_bar : i + 1]
+    window_highs = highs[entry_bar : i]
+    window_lows  = lows[entry_bar : i]
 
     lh_price = _latest_confirmed_short_LH(window_highs, window_lows)
     if lh_price is None:
@@ -120,14 +121,15 @@ def update_trailing_sl_long(
     current_sl: float,
 ) -> float:
     """
+    Stop in force DURING bar i, built from bars that closed before it.
     LONG: SL can only move UP.
     Move SL to the last HL *only after* a new HH has been printed on 60M.
     """
     if i <= entry_bar:
         return current_sl
 
-    window_highs = highs[entry_bar : i + 1]
-    window_lows  = lows[entry_bar : i + 1]
+    window_highs = highs[entry_bar : i]
+    window_lows  = lows[entry_bar : i]
 
     hl_price = _latest_confirmed_long_HL(window_highs, window_lows)
     if hl_price is None:

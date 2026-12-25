@@ -53,6 +53,23 @@ def _compute_atr14(df: pd.DataFrame) -> np.ndarray:
     return tr.ewm(span=14, adjust=False).mean().values
 
 
+def _map_previous_day(daily_dates, values, trading_dates) -> dict:
+    """
+    Map each trading date to the value from the last daily bar BEFORE it.
+
+    A day's own bar is only complete after the close, so intraday bars must
+    not use it.  Dates with no earlier daily bar are left out of the dict.
+    """
+    daily_dates = np.asarray(daily_dates)
+    values      = np.asarray(values)
+    out = {}
+    for d in trading_dates:
+        pos = np.searchsorted(daily_dates, d, side="left") - 1
+        if pos >= 0:
+            out[d] = values[pos]
+    return out
+
+
 def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK = 4):
     # ── CSV fallback (backtest / local dev only) ──────────────────────────────
     # fetch_historical does not exist on the VPS.  The import is guarded so
@@ -107,8 +124,11 @@ def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK = 4):
     daily_zones = build_daily_consolidation_zones(df_daily)
     atr_arr = _compute_atr14(df_60m)
 
-    date_to_g1 = dict(zip(df_daily["date"].dt.date, df_daily["gate1_bias"]))
-    date_to_g0 = dict(zip(df_daily["date"].dt.date, df_daily["gate0_state"]))
+    # Intraday bars see the gates as of the previous completed daily bar.
+    daily_dates   = df_daily["date"].dt.date
+    trading_dates = df_60m["date"].dt.date.unique()
+    date_to_g1 = _map_previous_day(daily_dates, df_daily["gate1_bias"],  trading_dates)
+    date_to_g0 = _map_previous_day(daily_dates, df_daily["gate0_state"], trading_dates)
 
     df_out = compute_gate2_signals(df_60m, g1_bias, date_to_g1, daily_zones, atr_arr=atr_arr)
     df_out["gate0_state"] = df_out["trading_date"].map(date_to_g0).fillna("RANGING")

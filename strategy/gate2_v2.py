@@ -46,10 +46,12 @@ def _swing_lows_idx(lows: np.ndarray, lookback: int) -> list:
 
 
 # ── Path A: Trending ──────────────────────────────────────────────────────────
+# A swing at bar x is only confirmed once SWING_LOOKBACK more bars have closed,
+# so bar i may use it only when x + SWING_LOOKBACK <= i.
 
 def _check_trending_short(highs, lows, closes, i, sh_idx, sl_idx):
-    past_sl = [x for x in sl_idx if x < i]
-    past_sh = [x for x in sh_idx if x < i]
+    past_sl = [x for x in sl_idx if x + SWING_LOOKBACK <= i]
+    past_sh = [x for x in sh_idx if x + SWING_LOOKBACK <= i]
     if len(past_sl) < 2 or len(past_sh) < 1:
         return None
     ll_idx = past_sl[-1]
@@ -65,8 +67,8 @@ def _check_trending_short(highs, lows, closes, i, sh_idx, sl_idx):
 
 
 def _check_trending_long(highs, lows, closes, i, sh_idx, sl_idx):
-    past_sh = [x for x in sh_idx if x < i]
-    past_sl = [x for x in sl_idx if x < i]
+    past_sh = [x for x in sh_idx if x + SWING_LOOKBACK <= i]
+    past_sl = [x for x in sl_idx if x + SWING_LOOKBACK <= i]
     if len(past_sh) < 2 or len(past_sl) < 1:
         return None
     hh_idx = past_sh[-1]

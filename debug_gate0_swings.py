@@ -255,7 +255,9 @@ for i in range(len(df)):
     low_i = lows[i]
     close_i = closes[i]
 
+    # A swing at bar j is only visible from bar j + lookback[j] (as in gate0_v2.py)
     hist = df.iloc[: i + 1]
+    hist = hist[np.arange(i + 1) + lookback_s.to_numpy()[: i + 1] <= i]
 
     sh_hist = hist.loc[hist["is_sh"], ["date", "high", "close", "lookback_used"]].copy()
     sl_hist = hist.loc[hist["is_sl"], ["date", "low", "close", "lookback_used"]].copy()

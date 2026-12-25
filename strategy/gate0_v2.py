@@ -141,6 +141,18 @@ def find_swing_lows(series: pd.Series, DEFAULT_LOOKBACK) -> pd.Series:
     return pd.Series(is_sl, index=s.index)
 
 
+def confirmed_swing_values(is_swing, prices, lookback, i: int) -> np.ndarray:
+    """
+    Prices of the swings that are knowable once bar i has closed.
+
+    A swing at bar j needs lookback[j] more bars after it before it is
+    confirmed, so it only becomes visible at bar j + lookback[j].
+    """
+    j = np.flatnonzero(np.asarray(is_swing)[: i + 1])
+    visible = j + np.asarray(lookback)[j] <= i
+    return np.asarray(prices, dtype=float)[j[visible]]
+
+
 # ── State machine ──────────────────────────────────────────────────────────────
 
 def compute_gate0_states(
@@ -149,7 +161,8 @@ def compute_gate0_states(
     history: int = DEFAULT_HISTORY,
 ) -> pd.Series:
     """
-    Bar-by-bar Gate0 state machine.
+    Bar-by-bar Gate0 state machine.  The state at bar i uses only swings that
+    are confirmed by the close of bar i, so it never looks ahead.
 
     Parameters
     ----------
@@ -183,8 +196,8 @@ def compute_gate0_states(
             states.append(RANGING)
             continue
 
-        sh_vals = df.loc[:i][df.loc[:i]["is_sh"]]["high"].values
-        sl_vals = df.loc[:i][df.loc[:i]["is_sl"]]["low"].values
+        sh_vals = confirmed_swing_values(df["is_sh"], df["high"], lookback_s, i)
+        sl_vals = confirmed_swing_values(df["is_sl"], df["low"],  lookback_s, i)
 
         if len(sh_vals) < 2 or len(sl_vals) < 2:
             states.append(RANGING)
