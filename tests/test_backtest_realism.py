@@ -66,8 +66,7 @@ class TestNoLookahead:
             assert cut0.iloc[-1] == full0.iloc[n - 1]
             assert cut1.iloc[-1] == full1.iloc[n - 1]
 
-    def test_full_pipeline(self, monkeypatch):
-        monkeypatch.setattr(signal_v2, "_svm_available", False)
+    def test_full_pipeline(self):
         df_60m, daily = _market()
         full = signal_v2.generate_signals(df_60m, daily)
         assert set(full["signal"]) == {"NONE", "LONG", "SHORT"}

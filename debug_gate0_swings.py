@@ -14,7 +14,6 @@ What it adds
 - HH/LH and HL/LL structure tags
 - explicit indication trigger levels
 - explicit confirmation / failure threshold levels
-- optional SVM dynamic lookback injection to mirror signal_v2.py flow
 - cleaner terminal sections
 - writes 3 CSVs:
     1) debug_gate0_output.csv
@@ -48,17 +47,8 @@ from strategy.gate0_v2 import (
     DEFAULT_HISTORY,
 )
 
-try:
-    from strategy.svm_predictor import predict_lookback
-    SVM_AVAILABLE = True
-except Exception:
-    predict_lookback = None
-    SVM_AVAILABLE = False
-
-
 # ── config ────────────────────────────────────────────────────────────────────
-USE_SVM_LOOKBACK = True
-FALLBACK_LOOKBACK = 4
+LOOKBACK = 4
 HISTORY = DEFAULT_HISTORY
 PRINT_LAST_N = 30
 
@@ -153,77 +143,18 @@ def _prepare_daily_df() -> pd.DataFrame:
     return df
 
 
-def _attach_lookback(df: pd.DataFrame) -> pd.DataFrame:
-    work = df.copy()
-    work["date"] = pd.to_datetime(work["date"]).dt.normalize()
-
-    if not USE_SVM_LOOKBACK:
-        work["lookback_used"] = int(FALLBACK_LOOKBACK)
-        work["lookback_class"] = f"FIXED_{int(FALLBACK_LOOKBACK)}"
-        return work
-
-    if not SVM_AVAILABLE:
-        work["lookback_used"] = int(FALLBACK_LOOKBACK)
-        work["lookback_class"] = f"FALLBACK_{int(FALLBACK_LOOKBACK)}"
-        return work
-
-    required = {"date", "open", "high", "low", "close"}
-    if not required.issubset(work.columns):
-        work["lookback_used"] = int(FALLBACK_LOOKBACK)
-        work["lookback_class"] = f"FALLBACK_{int(FALLBACK_LOOKBACK)}"
-        return work
-
-    try:
-        preddf = predict_lookback(work[["date", "open", "high", "low", "close"]].copy())
-        preddf = preddf.copy()
-        preddf["date"] = pd.to_datetime(preddf["date"]).dt.normalize()
-
-        keep_cols = [c for c in ["date", "predictedlookback", "predictedlookbackclass"] if c in preddf.columns]
-        preddf = preddf[keep_cols].drop_duplicates("date", keep="last").sort_values("date")
-
-        work = work.merge(preddf, on="date", how="left")
-
-        work["predictedlookback"] = (
-            pd.to_numeric(work.get("predictedlookback"), errors="coerce")
-            .ffill()
-            .fillna(FALLBACK_LOOKBACK)
-            .astype("int64")
-        )
-
-        if "predictedlookbackclass" in work.columns:
-            work["predictedlookbackclass"] = work["predictedlookbackclass"].ffill()
-        else:
-            work["predictedlookbackclass"] = np.nan
-
-        work["lookback_used"] = work["predictedlookback"].astype("int64")
-        work["lookback_class"] = work["predictedlookbackclass"].fillna(
-            "LB_" + work["lookback_used"].astype(str)
-        )
-        return work
-
-    except Exception:
-        work["lookback_used"] = int(FALLBACK_LOOKBACK)
-        work["lookback_class"] = f"FALLBACK_{int(FALLBACK_LOOKBACK)}"
-        return work
-
-
 # ── fetch and prep data ───────────────────────────────────────────────────────
 print("Fetching daily NIFTY data...")
 df = _prepare_daily_df()
-df = _attach_lookback(df)
+df["lookback_used"] = LOOKBACK
+df["lookback_class"] = f"FIXED_{LOOKBACK}"
 
 print(
     f"  Got {len(df)} daily bars  "
     f"({df['date'].iloc[0].date()} → {df['date'].iloc[-1].date()})"
 )
 
-if USE_SVM_LOOKBACK:
-    mode = "dynamic SVM lookback" if SVM_AVAILABLE else "fallback fixed lookback"
-else:
-    mode = "fixed lookback"
-
-print(f"  Debug mode: {mode}")
-print(f"  Fallback lookback: {FALLBACK_LOOKBACK}\n")
+print(f"  Fixed lookback: {LOOKBACK}\n")
 
 
 # ── build lookback Series exactly as compute_gate0_states() does ─────────────

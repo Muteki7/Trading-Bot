@@ -29,12 +29,18 @@ trade's rupee P&L.  See round_trip_cost().
 Metrics: CAGR uses calendar dates.  Sharpe, Calmar and max drawdown use a daily
 equity curve that includes the open trade's unrealised P&L.
 
-Exit priority (unchanged from v2):
-    1. Gate 0 flips to CORRECTION/RANGING → exit immediately
-    2. Price hits trailing SL level       → stopped out
+Lookback: with --lookback svm (the default), each day's swing lookback comes
+from the walk-forward predictions in data/svm/lookback_predictions.csv, and
+trading starts once the first prediction exists.  A trade keeps the lookback it
+was opened with, so a switch never closes an open trade.
+
+Exit priority:
+    1. Price hits trailing SL level       → stopped out
+    2. Gate 0 flips to CORRECTION/RANGING → exit at the bar's close
     3. MAX_HOLD_BARS reached              → time-based exit
     4. End of data                        → force close
 """
+import argparse
 import sys
 import pandas as pd
 import numpy as np
@@ -99,6 +105,7 @@ RISK_CFG = RiskConfig(
 )
 
 OUTPUT_DIR = PROJECT_ROOT
+SVM_PREDICTIONS = PROJECT_ROOT / "data" / "svm" / "lookback_predictions.csv"
 
 
 # ── Core backtest loop ─────────────────────────────────────────────────────────
@@ -122,6 +129,8 @@ def run_backtest(signals: pd.DataFrame):
     entry_bar   = None
     entry_date  = None
     entry_path  = None
+    lookback    = None
+    gate0_col   = "gate0_state"
     bars_held   = 0
     current_lots      = 1
     current_breakdown = {}
@@ -146,6 +155,10 @@ def run_backtest(signals: pd.DataFrame):
                 entry_bar    = i
                 entry_date   = row["date"]
                 entry_path   = sig_row["path"]
+                # The trade keeps its own lookback, even if the SVM switches later
+                lookback     = sig_row.get("lookback")
+                gate0_col    = (f"gate0_state_{lookback}"
+                                if f"gate0_state_{lookback}" in df.columns else "gate0_state")
                 bars_held    = 0
                 entry_price  = (raw_entry - SLIPPAGE_PTS if direction == "SHORT"
                                 else raw_entry + SLIPPAGE_PTS)
@@ -171,22 +184,7 @@ def run_backtest(signals: pd.DataFrame):
             else:
                 sl_level = update_trailing_sl_long(highs, lows, i, entry_bar, sl_level)
 
-            # Exit 1: Gate 0 correction/ranging
-            if row["gate0_state"] in ("CORRECTION", "RANGING"):
-                exit_price  = (row["close"] + SLIPPAGE_PTS if direction == "SHORT"
-                               else row["close"] - SLIPPAGE_PTS)
-                pnl_pts     = (entry_price - exit_price if direction == "SHORT"
-                               else exit_price - entry_price)
-                trade = _close_trade(
-                    engine, entry_date, entry_price, direction, entry_path,
-                    row["date"], exit_price, "GATE0_FLIP", pnl_pts,
-                    bars_held, initial_sl, sl_level, current_lots, equity_at_entry,
-                    current_breakdown)
-                trades.append(trade)
-                in_trade = False
-                continue
-
-            # Exit 2: Trailing SL hit
+            # Exit 1: Trailing SL hit. It fills during the bar, before a close exit
             sl_hit = (direction == "SHORT" and row["high"] >= sl_level) or \
                      (direction == "LONG"  and row["low"]  <= sl_level)
             if sl_hit:
@@ -203,7 +201,22 @@ def run_backtest(signals: pd.DataFrame):
                     engine, entry_date, entry_price, direction, entry_path,
                     row["date"], exit_price, "SL_HIT", pnl_pts,
                     bars_held, initial_sl, sl_level, current_lots, equity_at_entry,
-                    current_breakdown)
+                    current_breakdown, lookback)
+                trades.append(trade)
+                in_trade = False
+                continue
+
+            # Exit 2: Gate 0 correction/ranging, on the trade's own lookback
+            if row[gate0_col] in ("CORRECTION", "RANGING"):
+                exit_price  = (row["close"] + SLIPPAGE_PTS if direction == "SHORT"
+                               else row["close"] - SLIPPAGE_PTS)
+                pnl_pts     = (entry_price - exit_price if direction == "SHORT"
+                               else exit_price - entry_price)
+                trade = _close_trade(
+                    engine, entry_date, entry_price, direction, entry_path,
+                    row["date"], exit_price, "GATE0_FLIP", pnl_pts,
+                    bars_held, initial_sl, sl_level, current_lots, equity_at_entry,
+                    current_breakdown, lookback)
                 trades.append(trade)
                 in_trade = False
                 continue
@@ -218,7 +231,7 @@ def run_backtest(signals: pd.DataFrame):
                     engine, entry_date, entry_price, direction, entry_path,
                     row["date"], exit_price, "MAX_HOLD", pnl_pts,
                     bars_held, initial_sl, sl_level, current_lots, equity_at_entry,
-                    current_breakdown)
+                    current_breakdown, lookback)
                 trades.append(trade)
                 in_trade = False
                 continue
@@ -238,7 +251,7 @@ def run_backtest(signals: pd.DataFrame):
             engine, entry_date, entry_price, direction, entry_path,
             last["date"], exit_price, "END_OF_DATA",
             pnl_pts, bars_held, initial_sl, sl_level,
-            current_lots, equity_at_entry, current_breakdown))
+            current_lots, equity_at_entry, current_breakdown, lookback))
 
     trades_df = pd.DataFrame(trades)
     summary   = (_compute_summary(trades_df, daily_equity_curve(df, trades_df), engine)
@@ -299,7 +312,8 @@ def _close_trade(engine: RiskEngine,
                  entry_date, entry_price, direction, path,
                  exit_date, exit_price, reason, pnl_pts,
                  bars_held, initial_sl, final_sl,
-                 lots, equity_before, lot_breakdown: dict) -> dict:
+                 lots, equity_before, lot_breakdown: dict,
+                 lookback=None) -> dict:
     """Close trade, update engine, return log dict.  pnl_rupees is after costs."""
     costs      = round_trip_cost(direction, entry_price, exit_price, lots,
                                  entry_date, exit_date)
@@ -313,6 +327,7 @@ def _close_trade(engine: RiskEngine,
         "exit_date":        exit_date,
         "direction":        direction,
         "path":             path,
+        "lookback":         lookback,
         "entry_price":      round(entry_price, 2),
         "exit_price":       round(exit_price,  2),
         "initial_sl":       round(initial_sl,  2) if initial_sl else None,
@@ -524,7 +539,37 @@ def plot_results(trades: pd.DataFrame, daily_equity: pd.Series, summary: dict,
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
+def load_svm_lookbacks(df_daily: pd.DataFrame, path: Path = SVM_PREDICTIONS):
+    """
+    Walk-forward lookback for each daily bar, and the first prediction date.
+
+    Days before the first prediction get lookback 4.  They only fill the
+    Series: trading starts after the first prediction.
+    """
+    if not Path(path).exists():
+        raise FileNotFoundError(
+            f"{path} not found. Run svm/make_labels.py and svm/walk_forward.py first, "
+            f"or pass a fixed lookback such as --lookback 4.")
+    preds = pd.read_csv(path, parse_dates=["date"])
+    first = preds["date"].min()
+    days  = pd.to_datetime(df_daily["date"]).dt.normalize()
+    out   = days.map(preds.set_index("date")["lookback"])
+    if out[days >= first].isna().any():
+        raise ValueError(f"{path} has no prediction for some days after {first.date()}. "
+                         f"Run svm/walk_forward.py again.")
+    return out.fillna(4).astype("int64"), first
+
+
+def _parse_args():
+    ap = argparse.ArgumentParser(description="NIFTY 50 market structure backtest")
+    ap.add_argument("--lookback", default="svm",
+                    help="'svm' (default) for walk-forward predictions, or a fixed number such as 4")
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
+    args = _parse_args()
+
     # ── Load historical CSV data explicitly ───────────────────────────────────
     # fetch_historical.py reads from:
     #   data/historical_cache/NIFTY_50_60minute.csv
@@ -542,7 +587,14 @@ if __name__ == "__main__":
     # Pass data directly into the pipeline — the internal kite fallback
     # inside signal_v2.generate_signals() is bypassed entirely.
     print("\nGenerating signals (v2 pipeline)...")
-    signals = generate_signals(df_60m=df_60m, df_daily=df_daily)
+    if args.lookback == "svm":
+        lookbacks, first = load_svm_lookbacks(df_daily)
+        signals = generate_signals(df_60m, df_daily, DEFAULT_LOOKBACK=lookbacks)
+        signals = signals[signals["date"].dt.normalize() > first].reset_index(drop=True)
+        print(f"Walk-forward SVM lookback, trading from {signals['date'].iloc[0].date()}")
+    else:
+        signals = generate_signals(df_60m, df_daily, DEFAULT_LOOKBACK=int(args.lookback))
+        print(f"Fixed lookback {int(args.lookback)}, full history")
 
     print("\nRunning backtest v3 (dynamic risk sizing)...")
     trades, summary, engine = run_backtest(signals)

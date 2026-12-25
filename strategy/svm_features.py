@@ -1,17 +1,10 @@
 """
-You need to extract exactly these four functions verbatim from your notebook into this file — no logic changes
+svm_features.py  -  Inputs for the lookback SVM
+===============================================
+build_features() turns daily bars into the five inputs.  The value for a day
+uses data up to that day's close only.
 
-compute_kama() — from cell id: 48540b9e
-
-build_candidate_moments() — from cell id: fc0632c9 (the df_feat builder)
-
-fit_heuristic_thresholds() — from cell id: a6ace88a
-
-apply_heuristic_label() — from cell id: a6ace88a
-
-make_xy() — from cell id: a6dfe21a
-
-These functions are pure computations with no training dependency, so they're safe to run live.
+The windows and FFD_D are fixed in advance.  They are not tuned on results.
 """
 
 from __future__ import annotations
@@ -22,34 +15,11 @@ from statsmodels.tsa.stattools import adfuller
 
 EPS = 1e-12
 
-WINDOW_GRID = {
-    "mean_w":   [3, 5, 10, 20],
-    "logvar_w": [5, 10, 20, 40],
-    "skew_w":   [10, 20, 40],
-    "kurt_w":   [20, 40, 60],
-}
-all_windows = sorted({w for vals in WINDOW_GRID.values() for w in vals})
+# Lowest d that makes log KAMA stationary (find_min_ffd_d), using 2015-2017 only
+FFD_D     = 0.4
+FFD_THRES = 1e-4
 
-
-def normalize_cfg(cfg):
-    cfg = dict(cfg)
-    int_keys   = ["mean_w", "logvar_w", "skew_w", "kurt_w"]
-    float_keys = ["var_q", "kurt_q", "mean_q"]
-    for k in int_keys:
-        cfg[k] = int(round(cfg[k]))
-    for k in float_keys:
-        cfg[k] = float(cfg[k])
-    return cfg
-
-
-def cfg_feature_cols(cfg):
-    cfg = normalize_cfg(cfg)
-    return [
-        f"kama_mean_{cfg['mean_w']}",
-        f"kama_logvar_{cfg['logvar_w']}",
-        f"kama_skew_{cfg['skew_w']}",
-        f"kama_kurt_{cfg['kurt_w']}",
-    ]
+FEATURES = ["kama_mean_20", "kama_logvar_20", "kama_skew_40", "kama_kurt_40", "rel_vol"]
 
 #KAMA
 
@@ -170,63 +140,25 @@ def find_min_ffd_d(series: pd.Series, d_range=(0.0, 1.0), n_steps=21, thres=1e-4
     print(f"→ Correlation with original log-price at d={min_d:.4f}: "
           f"{scan_df.loc[scan_df['d'] == min_d, 'corr_with_original'].values}")
 
-    return min_d, scan_df  # ← THIS WAS MISSING
+    return min_d, scan_df
 
 
-def build_candidate_moments(df, ret_col="kama_ret", windows=all_windows):
-    out = df.copy()
-    for w in windows:
-        r = out[ret_col].rolling(w)
-        out[f"kama_mean_{w}"] = r.mean()
-        out[f"kama_logvar_{w}"] = np.log(r.var() + EPS)
-        out[f"kama_skew_{w}"] = r.apply(lambda x: skew(x, bias=False), raw=False)
-        out[f"kama_kurt_{w}"] = r.apply(lambda x: kurtosis(x, fisher=True, bias=False), raw=False)
-    return out
+def build_features(df_daily: pd.DataFrame) -> pd.DataFrame:
+    """One row per daily bar: date plus FEATURES (NaN until warmed up)."""
+    close = pd.to_numeric(df_daily["close"], errors="raise").reset_index(drop=True)
 
-def fit_heuristic_thresholds(train_df, cfg):
-    mean_col, var_col, skew_col, kurt_col = cfg_feature_cols(cfg)
-    return {
-        "mean_thresh": train_df[mean_col].quantile(cfg["mean_q"]),
-        "var_thresh": train_df[var_col].quantile(cfg["var_q"]),
-        #"skew_thresh": train_df[skew_col].quantile(cfg["skew_q"]),
-        "kurt_thresh": train_df[kurt_col].quantile(cfg["kurt_q"]),
-    }
+    # KAMA, differenced just enough to be stationary while keeping memory
+    log_kama = np.log(compute_kama(close))
+    x = frac_diff_ffd(log_kama, d=FFD_D, thres=FFD_THRES).reindex(close.index)
 
-def apply_heuristic_label(df, cfg, thr):
-    mean_col, var_col, skew_col, kurt_col = cfg_feature_cols(cfg)
+    # Volatility: the last month against its own typical level over the past year
+    vol = np.log(close).diff().rolling(20).std()
 
-    out = pd.Series("R0_MID", index=df.index, dtype=object)
-    missing = df[[mean_col, var_col, skew_col, kurt_col]].isna().any(axis=1)
-    out.loc[missing] = np.nan
-
-    short_mask = (
-        (df[skew_col] < -0.5) &
-        (df[kurt_col] > thr["kurt_thresh"]) &
-        (df[var_col] > thr["var_thresh"]) &
-        (df[mean_col] <= thr["mean_thresh"])
-    )
-
-    long_mask = (
-        (df[mean_col] > thr["mean_thresh"]) &
-        (df[skew_col] > 0.0) &
-        (df[kurt_col] <= thr["kurt_thresh"]) &
-        (df[var_col] < thr["var_thresh"] + 0.5)
-    )
-
-    out.loc[short_mask] = "R1_SHORT"
-    out.loc[long_mask] = "R2_LONG"
-    return out
-
-def make_xy(train_df, test_df, base_cols, expected_columns=None):
-    X_train = train_df[base_cols + ["heuristic_regime_label"]].copy()
-    X_test = test_df[base_cols + ["heuristic_regime_label"]].copy()
-
-    X_train = pd.get_dummies(X_train, columns=["heuristic_regime_label"], dummy_na=False)
-    X_test = pd.get_dummies(X_test, columns=["heuristic_regime_label"], dummy_na=False)
-
-    X_train, X_test = X_train.align(X_test, join="outer", axis=1, fill_value=0)
-
-    if expected_columns is not None:
-        X_test = X_test.reindex(columns=expected_columns, fill_value=0)
-
-    return X_train, X_test
+    return pd.DataFrame({
+        "date":           pd.to_datetime(df_daily["date"]).dt.normalize().to_numpy(),
+        "kama_mean_20":   x.rolling(20).mean(),
+        "kama_logvar_20": np.log(x.rolling(20).var() + EPS),
+        "kama_skew_40":   x.rolling(40).apply(lambda w: skew(w, bias=False), raw=True),
+        "kama_kurt_40":   x.rolling(40).apply(lambda w: kurtosis(w, fisher=True, bias=False), raw=True),
+        "rel_vol":        vol / vol.rolling(252).median(),
+    })

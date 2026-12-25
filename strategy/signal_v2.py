@@ -31,15 +31,6 @@ from strategy.gate0_v2 import compute_gate0_states
 from strategy.gate1_v2 import compute_gate1_bias
 from strategy.gate2_v2 import compute_gate2_signals, build_daily_consolidation_zones
 
-# ── at top of signal_v2.py, after existing imports ───────────────────
-from pathlib import Path as _Path
-_SVM_MODEL = _Path(__file__).parent / "svm_lookback.pkl"
-_svm_available = _SVM_MODEL.exists()
-
-if _svm_available:
-    from strategy.svm_predictor import predict_lookback
-
-
 def _compute_atr14(df: pd.DataFrame) -> np.ndarray:
     """14-period Wilder EWM ATR on 60M OHLC."""
     high       = df["high"]
@@ -70,7 +61,23 @@ def _map_previous_day(daily_dates, values, trading_dates) -> dict:
     return out
 
 
-def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK = 4):
+LOOKBACKS = (2, 4, 8)    # swing lookbacks the SVM can choose from
+
+
+def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK=4):
+    """
+    Run Gate 0 -> Gate 1 -> Gate 2 and return one row per 60M bar.
+
+    DEFAULT_LOOKBACK is the daily swing lookback:
+      - an int: the same lookback every day
+      - a Series with one value per row of df_daily: the lookback chosen at
+        that day's close.  It takes effect on the next trading day.
+
+    For a Series, the gates run separately for every lookback in LOOKBACKS and
+    each bar uses the row of the lookback in force.  The extra columns
+    gate0_state_2, gate0_state_4 and gate0_state_8 let an open trade keep the
+    lookback it was opened with.
+    """
     # ── CSV fallback (backtest / local dev only) ──────────────────────────────
     # fetch_historical does not exist on the VPS.  The import is guarded so
     # live mode (which always passes both DataFrames) never triggers it.
@@ -81,44 +88,58 @@ def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK = 4):
         if df_daily is None:
             df_daily = load_daily()
 
+    if not isinstance(DEFAULT_LOOKBACK, pd.Series):
+        return _signals_for_lookback(df_60m, df_daily, int(DEFAULT_LOOKBACK))
+
+    streams = {lb: _signals_for_lookback(df_60m, df_daily, lb) for lb in LOOKBACKS}
+    return combine_lookbacks(streams, df_daily["date"], DEFAULT_LOOKBACK)
+
+
+def combine_lookbacks(streams: dict, daily_dates, lookback) -> pd.DataFrame:
+    """
+    Pick each 60M bar's row from the stream of the lookback in force.
+
+    streams  : {lookback: generate_signals() output for that fixed lookback}
+    lookback : one value per daily date, chosen at that day's close
+    """
+    chosen = np.asarray(lookback)
+    if len(chosen) != len(daily_dates):
+        raise ValueError(f"lookback has {len(chosen)} values for {len(daily_dates)} daily bars")
+    if not np.isin(chosen, list(streams)).all():
+        raise ValueError(f"lookback values must be one of {sorted(streams)}")
+
+    keys   = list(streams)
+    n      = len(streams[keys[0]])
+    days   = streams[keys[0]]["date"].dt.date
+    in_use = _map_previous_day(pd.to_datetime(daily_dates).dt.date, chosen, days.unique())
+
+    # The first day has no earlier daily bar, so its gates are RANGING either way
+    bar_lookback = days.map(in_use).fillna(chosen[0]).astype("int64").to_numpy()
+    stream_no    = np.array([keys.index(lb) for lb in bar_lookback])
+
+    out = (pd.concat(streams.values(), ignore_index=True)
+           .iloc[stream_no * n + np.arange(n)].reset_index(drop=True))
+    for lb, stream in streams.items():
+        out[f"gate0_state_{lb}"] = stream["gate0_state"].to_numpy()
+    return out
+
+
+def _signals_for_lookback(df_60m, df_daily, lookback: int) -> pd.DataFrame:
+    """The full gate pipeline with one lookback for the whole history."""
     df_60m = df_60m.copy()
     df_daily = df_daily.copy()
 
     df_60m["date"] = pd.to_datetime(df_60m["date"])
     df_daily["date"] = pd.to_datetime(df_daily["date"])
 
-    # ── SVM dynamic lookback injection (VPS only) ─────────────────────
-    if _svm_available and not isinstance(DEFAULT_LOOKBACK, pd.Series):
-        try:
-            preddf = predict_lookback(df_daily)
-            preddf["date"] = pd.to_datetime(preddf["date"]).dt.normalize()
-            _daily_work = df_daily.copy()
-            _daily_work["date"] = pd.to_datetime(_daily_work["date"]).dt.normalize()
-            _daily_work = _daily_work.merge(
-                preddf[["date", "predictedlookback"]], on="date", how="left"
-            )
-            _daily_work["predictedlookback"] = (
-                _daily_work["predictedlookback"]
-                .ffill()
-                .fillna(DEFAULT_LOOKBACK)
-                .astype(int)
-            )
-            DEFAULT_LOOKBACK = _daily_work["predictedlookback"]
-            df_daily = _daily_work
-        except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning(
-                f"SVM predict_lookback failed, falling back to LB={DEFAULT_LOOKBACK}: {exc}"
-            )
-
     for col in ["open", "high", "low", "close"]:
         df_60m[col] = pd.to_numeric(df_60m[col], errors="raise")
         df_daily[col] = pd.to_numeric(df_daily[col], errors="raise")
 
-    g0_states = compute_gate0_states(df_daily, DEFAULT_LOOKBACK=DEFAULT_LOOKBACK)
+    g0_states = compute_gate0_states(df_daily, DEFAULT_LOOKBACK=lookback)
     df_daily["gate0_state"] = g0_states
 
-    g1_bias = compute_gate1_bias(df_daily, g0_states, DEFAULT_LOOKBACK=DEFAULT_LOOKBACK)
+    g1_bias = compute_gate1_bias(df_daily, g0_states, DEFAULT_LOOKBACK=lookback)
     df_daily["gate1_bias"] = g1_bias
 
     daily_zones = build_daily_consolidation_zones(df_daily)
@@ -169,106 +190,16 @@ def generate_signals(df_60m=None, df_daily=None, DEFAULT_LOOKBACK = 4):
     df_out["risk_pct"] = pd.to_numeric(df_out["risk_pct"], errors="coerce")
     df_out["atr"] = pd.Series(np.round(atr_arr, 2), index=df_out.index, dtype="float64")
 
+    df_out["lookback"] = lookback
+
     cols = [
-        "date", "open", "high", "low", "close",
+        "date", "open", "high", "low", "close", "lookback",
         "gate0_state", "gate1_bias", "signal", "path",
         "entry_price", "sl_level", "risk_pts", "risk_pct", "atr"
     ]
     return df_out[cols].reset_index(drop=True)
 
 
-
-# To deal with the lookback naming inconsistency
-def _normalize_pred_columns(preddf: pd.DataFrame) -> pd.DataFrame:
-    pred = preddf.copy()
-
-    rename_map = {}
-    if "predicted_lookback" in pred.columns:
-        rename_map["predicted_lookback"] = "predictedlookback"
-    if "predictedlookbacklabel" in pred.columns:
-        # if this column contains numeric lookbacks in your current workflow,
-        # normalize it to predictedlookback for internal use
-        rename_map["predictedlookbacklabel"] = "predictedlookback"
-
-    if rename_map:
-        pred = pred.rename(columns=rename_map)
-
-    if "predictedlookback" not in pred.columns:
-        raise KeyError(
-            "preddf must contain one of: predictedlookback, predictedlookbacklabel, predicted_lookback"
-        )
-
-    pred["predictedlookback"] = pd.to_numeric(pred["predictedlookback"], errors="raise").astype("int64")
-    return pred
-
-def generate_svm_test_signals(df_60m, df_daily, preddf, fallback_lookback=4, history=4):
-    pred = _normalize_pred_columns(preddf)
-    pred["date"] = pd.to_datetime(pred["date"]).dt.normalize()
-
-    pred = (
-        pred[["date", "predictedlookback"]]
-        .drop_duplicates("date", keep="last")
-        .sort_values("date")
-        .reset_index(drop=True)
-    )
-
-    daily = df_daily.copy()
-    daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
-    for col in ["open", "high", "low", "close"]:
-        daily[col] = pd.to_numeric(daily[col], errors="raise")
-    daily = daily.sort_values("date").reset_index(drop=True)
-
-    intraday = df_60m.copy()
-    intraday["date"] = pd.to_datetime(intraday["date"])
-    for col in ["open", "high", "low", "close"]:
-        intraday[col] = pd.to_numeric(intraday[col], errors="raise")
-    intraday = intraday.sort_values("date").reset_index(drop=True)
-
-    test_start = pred["date"].min()
-    test_end = pred["date"].max()
-    max_lb = int(pred["predictedlookback"].max())
-    warmup_bars = max_lb * 2 + history + 5
-
-    start_idx = daily.index[daily["date"] >= test_start][0]
-    end_idx = daily.index[daily["date"] <= test_end][-1]
-    daily_start_idx = max(0, start_idx - warmup_bars)
-
-    daily_bt = daily.iloc[daily_start_idx:end_idx + 1].copy()
-    daily_bt = daily_bt.merge(pred, on="date", how="left")
-
-    daily_bt["predictedlookback"] = (
-        daily_bt["predictedlookback"]
-        .ffill()
-        .fillna(fallback_lookback)
-        .astype("int64")
-    )
-
-    intraday_bt = intraday[
-        (intraday["date"].dt.normalize() >= test_start) &
-        (intraday["date"].dt.normalize() <= test_end)
-    ].copy()
-
-    signals = generate_signals(
-        df_60m=intraday_bt,
-        df_daily=daily_bt,
-        DEFAULT_LOOKBACK=daily_bt["predictedlookback"]
-    )
-
-    signals["date"] = pd.to_datetime(signals["date"])
-    signals["trading_day"] = signals["date"].dt.normalize()
-
-    signals = signals.merge(
-        pred.rename(columns={"date": "trading_day"}),
-        on="trading_day",
-        how="left"
-    )
-
-    signals["predictedlookback"] = pd.to_numeric(signals["predictedlookback"], errors="coerce")
-
-    return signals[
-        (signals["trading_day"] >= test_start) &
-        (signals["trading_day"] <= test_end)
-    ].reset_index(drop=True)
 
 if __name__ == "__main__":
     signals = generate_signals()

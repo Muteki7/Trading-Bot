@@ -221,7 +221,7 @@ class RiskEngine:
 
         E   = self.equity
         E0  = self._initial_equity
-        growth      = E / E0 if E0 > 0 else 1.0
+        growth      = max(0.0, E / E0 if E0 > 0 else 1.0)   # equity can go below zero
         lots_eq_cap = cfg.equity_cap_base_lots * (growth ** cfg.equity_cap_gamma)
 
         return {

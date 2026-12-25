@@ -11,8 +11,8 @@ What it does
 ------------
 1. Fetches historical NIFTY daily + 60M OHLC via data.kite_data helpers.
 2. Slices to the requested out-of-sample window.
-3. Runs strategy.signal_v2.generate_signals(df_60m, df_daily) — which
-   internally calls predict_lookback() if svm_lookback.pkl exists.
+3. Runs strategy.signal_v2.generate_signals(df_60m, df_daily) with
+   the default fixed lookback of 4.
 4. Simulates trades bar-by-bar with the SAME rules as ShadowTracker:
        - Entry on signal = LONG/SHORT with valid entry_price/sl_level/risk_pts
        - Trailing SL via strategy.trailing_sl.*
@@ -408,13 +408,6 @@ def print_summary(trades_df: pd.DataFrame, signals: pd.DataFrame) -> None:
               f"PnL={sub['pnl_pts'].sum():+.1f} pts  "
               f"WR={len(sub[sub['pnl_pts']>0])/len(sub)*100:.1f}%")
 
-    # SVM lookback class distribution if present in signals
-    if "predictedlookbackclass" in signals.columns:
-        print(f"\n  SVM lookback class distribution:")
-        dist = signals.drop_duplicates("date", keep="last")["predictedlookbackclass"].value_counts()
-        for cls, cnt in dist.items():
-            print(f"    {cls:<8}  {cnt:>4} days  ({cnt/len(dist)*100:.1f}%)")
-
     print(sep)
 
 
@@ -445,7 +438,7 @@ def main() -> None:
         to_date=args.to_date,
     )
 
-    log.info("Running Gate0→Gate1→Gate2 + SVM pipeline via generate_signals()...")
+    log.info("Running Gate0→Gate1→Gate2 pipeline via generate_signals()...")
     signals = generate_signals(df_60m=df_60m_bt, df_daily=df_daily_bt)
 
     log.info(

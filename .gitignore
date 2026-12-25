@@ -4,3 +4,7 @@ strategy/__pycache__/
 docs/
 .agents/
 .claude/
+.env
+*.log
+live_state.json
+shadow_trades.csv
